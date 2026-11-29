@@ -15,6 +15,54 @@ const pool = new Pool({
     : false
 });
 
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+const SESSION_DURATION = 8 * 60 * 60 * 1000;
+
+function sign(value) {
+  return crypto
+    .createHmac("sha256", ADMIN_PASSWORD)
+    .update(value)
+    .digest("hex");
+}
+
+function isAdmin(req) {
+  if (!ADMIN_PASSWORD) return false;
+
+  const cookies = req.headers.cookie || "";
+  const match = cookies.match(/elite_admin_session=([^;]+)/);
+
+  if (!match) return false;
+
+  const parts = decodeURIComponent(match[1]).split(".");
+  if (parts.length !== 2) return false;
+
+  const timestamp = Number(parts[0]);
+
+  if (
+    !Number.isFinite(timestamp) ||
+    Date.now() - timestamp > SESSION_DURATION ||
+    timestamp > Date.now()
+  ) return false;
+
+  const expected = sign(parts[0]);
+
+  const a = Buffer.from(parts[1]);
+  const b = Buffer.from(expected);
+
+  return a.length === b.length &&
+    crypto.timingSafeEqual(a, b);
+}
+
+function requireAdmin(req, res, next) {
+  if (!isAdmin(req)) {
+    return res.status(401).json({
+      error: "Acesso não autorizado."
+    });
+  }
+
+  next();
+}
+
 async function initializeDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS keys (
@@ -38,7 +86,10 @@ app.get("/", (req, res) => {
 app.get("/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({ status: "online", database: "connected" });
+    res.json({
+      status: "online",
+      database: "connected"
+    });
   } catch {
     res.status(503).json({
       status: "error",
@@ -47,7 +98,329 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Ativação: vincula a Key ao primeiro Roblox UserId informado.
+// Login do administrador
+app.post("/admin/login", (req, res) => {
+  if (!ADMIN_PASSWORD) {
+    return res.status(503).json({
+      error: "Senha administrativa não configurada."
+    });
+  }
+
+  const password = req.body.password || "";
+
+  const a = Buffer.from(password);
+  const b = Buffer.from(ADMIN_PASSWORD);
+
+  const valid = a.length === b.length &&
+    crypto.timingSafeEqual(a, b);
+
+  if (!valid) {
+    return res.status(401).json({
+      error: "Senha incorreta."
+    });
+  }
+
+  const timestamp = String(Date.now());
+  const token = timestamp + "." + sign(timestamp);
+
+  res.setHeader(
+    "Set-Cookie",
+    `elite_admin_session=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
+  );
+
+  res.json({ success: true });
+});
+
+app.post("/admin/logout", (req, res) => {
+  res.setHeader(
+    "Set-Cookie",
+    "elite_admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+  );
+
+  res.json({ success: true });
+});
+
+// Painel administrativo
+app.get("/admin", (req, res) => {
+  res.type("html").send(`<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elite Admin</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#090b12;color:#fff;font-family:Arial,sans-serif;padding:20px}
+main{max-width:900px;margin:auto}
+h1{color:#e5b94b}
+.card{background:#151925;border:1px solid #30384b;border-radius:13px;padding:18px;margin:14px 0}
+input,button{padding:13px;border-radius:8px;border:0;font-size:15px}
+input{background:#252c3b;color:white;width:100%;margin:8px 0}
+button{background:#d6a83d;color:#111;font-weight:bold;cursor:pointer;margin:4px}
+button.danger{background:#c74343;color:white}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.stat{background:#20283a;padding:15px;border-radius:10px}
+.stat strong{display:block;font-size:25px;color:#e5b94b;margin-top:8px}
+.key{overflow-wrap:anywhere;border-bottom:1px solid #30384b;padding:13px 0}
+small{color:#abb4c8}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>👑 ELITE ADMIN</h1>
+<p><small>Elite Key System — Painel administrativo</small></p>
+
+<section id="login" class="card">
+<h2>Login do administrador</h2>
+<input id="password" type="password" placeholder="Senha administrativa">
+<button onclick="login()">Entrar</button>
+<p id="loginMsg"></p>
+</section>
+
+<section id="dashboard" class="hidden">
+<div class="card">
+<h2>Visão geral</h2>
+<div class="stats">
+<div class="stat">Total<strong id="total">0</strong></div>
+<div class="stat">Ativadas<strong id="active">0</strong></div>
+<div class="stat">Revogadas<strong id="revoked">0</strong></div>
+</div>
+</div>
+
+<div class="card">
+<h2>Gerar nova Key</h2>
+<button onclick="generateKey()">+ GERAR KEY</button>
+<p id="generated"></p>
+</div>
+
+<div class="card">
+<h2>Keys cadastradas</h2>
+<button onclick="loadKeys()">Atualizar lista</button>
+<div id="keys"></div>
+</div>
+
+<button class="danger" onclick="logout()">Sair do painel</button>
+</section>
+</main>
+
+<script>
+async function api(url, options={}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      "Content-Type":"application/json",
+      ...(options.headers || {})
+    }
+  });
+
+  const data = await response.json();
+
+  if (!response.ok) throw new Error(data.error || data.message || "Erro");
+
+  return data;
+}
+
+async function login() {
+  const msg = document.getElementById("loginMsg");
+
+  try {
+    await api("/admin/login", {
+      method:"POST",
+      body:JSON.stringify({
+        password:document.getElementById("password").value
+      })
+    });
+
+    showDashboard();
+  } catch(e) {
+    msg.textContent = e.message;
+  }
+}
+
+function showDashboard() {
+  document.getElementById("login").classList.add("hidden");
+  document.getElementById("dashboard").classList.remove("hidden");
+  loadKeys();
+}
+
+async function checkLogin() {
+  try {
+    await api("/admin/api/keys");
+    showDashboard();
+  } catch(e) {}
+}
+
+async function generateKey() {
+  try {
+    const data = await api("/admin/api/keys", {
+      method:"POST",
+      body:JSON.stringify({})
+    });
+
+    document.getElementById("generated").textContent =
+      "Nova Key: " + data.key;
+
+    loadKeys();
+  } catch(e) {
+    alert(e.message);
+  }
+}
+
+async function loadKeys() {
+  try {
+    const data = await api("/admin/api/keys");
+
+    document.getElementById("total").textContent = data.stats.total;
+    document.getElementById("active").textContent = data.stats.active;
+    document.getElementById("revoked").textContent = data.stats.revoked;
+
+    const container = document.getElementById("keys");
+    container.replaceChildren();
+
+    data.keys.forEach(item => {
+      const div = document.createElement("div");
+      div.className = "key";
+
+      const title = document.createElement("strong");
+      title.textContent = item.key_value;
+
+      const info = document.createElement("p");
+      info.textContent =
+        "ID: " + item.id +
+        " | Roblox: " + (item.roblox_user_id || "Não ativada") +
+        " | Status: " +
+        (item.revoked ? "Revogada" :
+        item.expires_at && new Date(item.expires_at) < new Date()
+          ? "Expirada" :
+        item.activated_at ? "Ativada" : "Disponível");
+
+      div.append(title, info);
+
+      if (!item.revoked) {
+        const btn = document.createElement("button");
+        btn.className = "danger";
+        btn.textContent = "Revogar";
+        btn.onclick = () => revokeKey(item.id);
+        div.append(btn);
+      }
+
+      container.append(div);
+    });
+  } catch(e) {
+    alert(e.message);
+  }
+}
+
+async function revokeKey(id) {
+  if (!confirm("Deseja realmente revogar esta Key?")) return;
+
+  try {
+    await api("/admin/api/keys/" + id + "/revoke", {
+      method:"POST",
+      body:JSON.stringify({})
+    });
+
+    loadKeys();
+  } catch(e) {
+    alert(e.message);
+  }
+}
+
+async function logout() {
+  await api("/admin/logout", {
+    method:"POST",
+    body:JSON.stringify({})
+  });
+
+  location.reload();
+}
+
+checkLogin();
+</script>
+</body>
+</html>`);
+});
+
+// API administrativa: listar Keys e estatísticas
+app.get("/admin/api/keys", requireAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT id, key_value, roblox_user_id,
+      created_at, activated_at, expires_at, revoked
+      FROM keys
+      ORDER BY id DESC
+      LIMIT 200
+    `);
+
+    const stats = await pool.query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (
+          WHERE activated_at IS NOT NULL
+          AND expires_at > NOW()
+          AND revoked = FALSE
+        )::int AS active,
+        COUNT(*) FILTER (
+          WHERE revoked = TRUE
+        )::int AS revoked
+      FROM keys
+    `);
+
+    res.json({
+      keys: result.rows,
+      stats: stats.rows[0]
+    });
+  } catch(error) {
+    console.error(error);
+    res.status(500).json({ error: "Erro ao consultar Keys." });
+  }
+});
+
+// Gerar Key
+app.post("/admin/api/keys", requireAdmin, async (req, res) => {
+  try {
+    const key = "ELITE-" +
+      crypto.randomBytes(12).toString("hex").toUpperCase();
+
+    await pool.query(
+      "INSERT INTO keys (key_value) VALUES ($1)",
+      [key]
+    );
+
+    res.json({ success: true, key });
+  } catch(error) {
+    console.error(error);
+    res.status(500).json({ error: "Erro ao gerar Key." });
+  }
+});
+
+// Revogar Key
+app.post("/admin/api/keys/:id/revoke", requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: "ID inválido." });
+    }
+
+    const result = await pool.query(
+      "UPDATE keys SET revoked = TRUE WHERE id = $1",
+      [id]
+    );
+
+    if (!result.rowCount) {
+      return res.status(404).json({ error: "Key não encontrada." });
+    }
+
+    res.json({ success: true });
+  } catch(error) {
+    console.error(error);
+    res.status(500).json({ error: "Erro ao revogar Key." });
+  }
+});
+
+// Ativação de Key
 app.post("/api/keys/activate", async (req, res) => {
   try {
     const { key, robloxUserId } = req.body;
@@ -59,57 +432,39 @@ app.post("/api/keys/activate", async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      "SELECT * FROM keys WHERE key_value = $1",
-      [key]
-    );
-
-    if (!result.rows.length) {
-      return res.status(404).json({
-        valid: false,
-        message: "Key não encontrada."
-      });
-    }
-
-    const item = result.rows[0];
-
-    if (item.revoked) {
-      return res.status(403).json({
-        valid: false,
-        message: "Key revogada."
-      });
-    }
-
-    if (item.activated_at) {
-      return res.status(409).json({
-        valid: false,
-        message: "Key já foi ativada."
-      });
-    }
-
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-    await pool.query(
+    const result = await pool.query(
       `UPDATE keys
        SET roblox_user_id = $1,
            activated_at = NOW(),
            expires_at = $2
-       WHERE id = $3`,
-      [String(robloxUserId), expiresAt, item.id]
+       WHERE key_value = $3
+       AND activated_at IS NULL
+       AND revoked = FALSE
+       RETURNING id`,
+      [String(robloxUserId), expiresAt, key]
     );
+
+    if (!result.rowCount) {
+      return res.status(409).json({
+        valid: false,
+        message: "Key inválida, revogada ou já ativada."
+      });
+    }
 
     res.json({
       valid: true,
       message: "Key ativada!",
       expiresAt
     });
-  } catch (error) {
+  } catch(error) {
     console.error(error);
     res.status(500).json({ valid: false, message: "Erro interno." });
   }
 });
 
-// Verificação da Key.
+// Verificação de Key
 app.post("/api/keys/verify", async (req, res) => {
   try {
     const { key, robloxUserId } = req.body;
@@ -119,7 +474,7 @@ app.post("/api/keys/verify", async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT * FROM keys
+      `SELECT id FROM keys
        WHERE key_value = $1
        AND roblox_user_id = $2
        AND revoked = FALSE
@@ -128,10 +483,8 @@ app.post("/api/keys/verify", async (req, res) => {
       [key, String(robloxUserId)]
     );
 
-    res.json({
-      valid: result.rows.length > 0
-    });
-  } catch (error) {
+    res.json({ valid: result.rowCount > 0 });
+  } catch(error) {
     console.error(error);
     res.status(500).json({ valid: false });
   }
@@ -142,7 +495,7 @@ const PORT = process.env.PORT || 3000;
 initializeDatabase()
   .then(() => {
     app.listen(PORT, () => {
-      console.log(`Elite Key System rodando na porta ${PORT}`);
+      console.log("Elite Key System rodando na porta " + PORT);
     });
   })
   .catch(error => {
