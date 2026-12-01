@@ -436,7 +436,7 @@ app.get("/getkey", async (req, res) => {
     return res.status(503).send("ELITE KEY SYSTEM: Anti-Bypass não configurado.");
   }
 
-  if (!/^[a-f0-9]{64}$/i.test(hash)) {
+  if (!/^[A-Za-z0-9]{64}$/.test(hash)) {
     return res.status(400).send("Acesso inválido. Conclua o Linkvertise para receber sua Key.");
   }
 
