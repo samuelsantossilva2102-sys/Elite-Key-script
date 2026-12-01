@@ -72,9 +72,12 @@ async function initializeDatabase() {
       created_at TIMESTAMPTZ DEFAULT NOW(),
       activated_at TIMESTAMPTZ,
       expires_at TIMESTAMPTZ,
-      revoked BOOLEAN DEFAULT FALSE
+      revoked BOOLEAN DEFAULT FALSE,
+      delivered_at TIMESTAMPTZ
     )
   `);
+
+  await pool.query("ALTER TABLE keys ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ");
 
   console.log("Banco de dados conectado e preparado!");
 }
@@ -420,6 +423,97 @@ app.post("/admin/api/keys/:id/revoke", requireAdmin, async (req, res) => {
   }
 });
 
+
+// Entrega de Key após confirmação do Linkvertise Anti-Bypassing
+app.get("/getkey", async (req, res) => {
+  const hash = String(req.query.hash || "").trim();
+  const token = process.env.LINKVERTISE_ANTI_BYPASS_TOKEN;
+
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (!token) {
+    return res.status(503).send("ELITE KEY SYSTEM: Anti-Bypass não configurado.");
+  }
+
+  if (!/^[a-f0-9]{64}$/i.test(hash)) {
+    return res.status(400).send("Acesso inválido. Conclua o Linkvertise para receber sua Key.");
+  }
+
+  try {
+    const verifyUrl = new URL("https://publisher.linkvertise.com/api/v1/anti_bypassing");
+    verifyUrl.searchParams.set("token", token);
+    verifyUrl.searchParams.set("hash", hash);
+
+    const response = await fetch(verifyUrl, {
+      method: "POST",
+      signal: AbortSignal.timeout(10000)
+    });
+    const confirmation = (await response.text()).trim();
+
+    if (!response.ok || confirmation !== "TRUE") {
+      return res.status(403).send("Não foi possível confirmar sua conclusão no Linkvertise. Volte pelo link oficial e tente novamente.");
+    }
+
+    const client = await pool.connect();
+    let key;
+
+    try {
+      await client.query("BEGIN");
+      const selected = await client.query(`
+        SELECT id FROM keys
+        WHERE activated_at IS NULL
+          AND delivered_at IS NULL
+          AND revoked = FALSE
+        ORDER BY id ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT 1
+      `);
+
+      if (!selected.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(503).send("No momento não há Keys disponíveis. Entre em contato com o suporte Elite.");
+      }
+
+      const updated = await client.query(
+        "UPDATE keys SET delivered_at = NOW() WHERE id = $1 RETURNING key_value",
+        [selected.rows[0].id]
+      );
+      key = updated.rows[0].key_value;
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    return res.type("html").send(`<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Elite — Sua Key</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090b12;color:#fff;font-family:Arial,sans-serif;padding:20px;box-sizing:border-box}
+main{width:100%;max-width:480px;background:#151925;border:1px solid #30384b;border-radius:16px;padding:24px;box-sizing:border-box;text-align:center}
+h1{color:#e5b94b}p{color:#c4cada}.key{padding:16px;background:#090b12;border:1px solid #e5b94b;border-radius:9px;overflow-wrap:anywhere;font-weight:bold;letter-spacing:1px}
+button{margin-top:14px;padding:13px 20px;border:0;border-radius:8px;background:#e5b94b;color:#111;font-weight:bold;font-size:16px}
+</style>
+</head>
+<body><main>
+<h1>👑 ELITE SCRIPTS</h1>
+<p>Linkvertise confirmado! Sua Key exclusiva:</p>
+<div class="key" id="key">${key}</div>
+<button onclick="navigator.clipboard.writeText(document.getElementById('key').textContent).then(()=>this.textContent='Copiada!').catch(()=>alert('Selecione e copie a Key manualmente.'))">COPIAR KEY</button>
+<p>Guarde sua Key. Ela pode ser ativada uma única vez e vale por 24 horas após a ativação.</p>
+</main></body></html>`);
+  } catch (error) {
+    console.error("Erro na entrega Linkvertise:", error);
+    return res.status(500).send("Erro ao entregar sua Key. Entre em contato com o suporte Elite.");
+  }
+});
+
 // Ativação de Key
 app.post("/api/keys/activate", async (req, res) => {
   try {
@@ -441,6 +535,7 @@ app.post("/api/keys/activate", async (req, res) => {
            expires_at = $2
        WHERE key_value = $3
        AND activated_at IS NULL
+       AND delivered_at IS NOT NULL
        AND revoked = FALSE
        RETURNING id`,
       [String(robloxUserId), expiresAt, key]
