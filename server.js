@@ -466,8 +466,8 @@ app.get("/getkey", async (req, res) => {
           AND delivered_at IS NULL
           AND revoked = FALSE
         ORDER BY id ASC
-        FOR UPDATE SKIP LOCKED
         LIMIT 1
+        FOR UPDATE SKIP LOCKED
       `);
 
       if (!selected.rowCount) {
