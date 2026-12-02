@@ -452,7 +452,12 @@ app.get("/getkey", async (req, res) => {
     const confirmation = (await response.text()).trim();
 
     if (!response.ok || confirmation !== "TRUE") {
-      return res.status(403).send("Não foi possível confirmar sua conclusão no Linkvertise. Volte pelo link oficial e tente novamente.");
+      // Diagnóstico sem expor o token nem o hash nos logs.
+      console.error("Linkvertise recusou a confirmação:", {
+        httpStatus: response.status,
+        response: confirmation.slice(0, 120)
+      });
+      return res.status(403).send("O Linkvertise não confirmou a conclusão. A equipe Elite está verificando a integração. Tente novamente pelo link oficial mais tarde.");
     }
 
     const client = await pool.connect();
