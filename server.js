@@ -452,12 +452,21 @@ app.get("/getkey", async (req, res) => {
     const confirmation = (await response.text()).trim();
 
     if (!response.ok || confirmation !== "TRUE") {
-      // Diagnóstico sem expor o token nem o hash nos logs.
+      // Diagnóstico sem expor o token nem o hash.
       console.error("Linkvertise recusou a confirmação:", {
         httpStatus: response.status,
         response: confirmation.slice(0, 120)
       });
-      return res.status(403).send("O Linkvertise não confirmou a conclusão. A equipe Elite está verificando a integração. Tente novamente pelo link oficial mais tarde.");
+
+      if (confirmation === "WRONG_TOKEN") {
+        return res.status(502).send("ERRO LINKVERTISE: o Anti-Bypass Token foi recusado. Confira o token salvo no Render.");
+      }
+
+      if (confirmation === "FALSE") {
+        return res.status(403).send("ERRO LINKVERTISE: hash não encontrado ou expirado. O link pode não ser um Target Link válido ou a confirmação chegou tarde.");
+      }
+
+      return res.status(502).send("ERRO LINKVERTISE: resposta inesperada da API (" + confirmation.slice(0, 80) + ").");
     }
 
     const client = await pool.connect();
